@@ -304,3 +304,26 @@
 @media(max-width:700px){
   .live-video{object-position:center 50%}
 }
+
+/* Christmas and New Year frames. Artwork lives in src/frames; measurements mirror src/strip.js (720-unit strip). */
+.photo-strip[data-frame="christmas"],.photo-strip[data-frame="newyear"]{width:min(300px,100%);padding:0;background-size:100% auto;background-repeat:repeat-y;overflow:hidden}
+.holiday-art{position:relative;z-index:1;display:block;width:100%;height:auto;pointer-events:none}
+.photo-strip:is([data-frame="christmas"],[data-frame="newyear"]) .strip-photo{margin:0 5.556% 1.944%;box-shadow:0 0 0 2px #fbeed6}
+.photo-strip:is([data-frame="christmas"],[data-frame="newyear"]) .strip-photo:nth-last-child(2){margin-bottom:0}
+.photo-strip:is([data-frame="christmas"],[data-frame="newyear"]) .empty-strip{margin:0 5.556%;box-shadow:0 0 0 2px #fbeed6}
+.frame-christmas,.frame-newyear{background-size:100% auto;background-repeat:no-repeat;background-position:top,bottom;padding:16px 6px 9px}
+.frame-christmas{background-color:#7d2328;background-image:url('./frames/christmas-top.svg'),url('./frames/christmas-bottom.svg')}
+.frame-newyear{background-color:#171e3b;background-image:url('./frames/new-year-top.svg'),url('./frames/new-year-bottom.svg')}
+.frame-christmas i,.frame-newyear i{height:11px;background:#fbeed6}
+
+/* Animated GIF result, beside the strip */
+.strip-stage{flex-wrap:wrap;gap:28px}
+.gif-card{width:min(270px,100%);margin:0}
+.gif-screen{position:relative;display:grid;place-items:center;min-height:200px;background:#22211d;box-shadow:0 12px 30px #0004}
+.gif-screen img{display:block;width:100%;height:auto;transition:opacity .2s}
+.gif-screen[aria-busy="true"] img{opacity:.45}
+.gif-screen p{margin:0;padding:24px;max-width:24ch;text-align:center;font:italic 15px/1.6 var(--serif);color:#d0c6b5}
+.gif-toggle{position:absolute;right:8px;top:8px;display:grid;place-items:center;width:40px;height:40px;padding:0;background:#24231fe8;border:1px solid #eee6d7;border-radius:50%;color:#fff}
+.gif-toggle svg{width:16px;height:16px;fill:currentColor}
+.gif-toggle:hover{background:var(--rust);color:#211e1a}
+.gif-card figcaption{margin:12px 0 5px;text-align:center;font:10px var(--mono);letter-spacing:.4px;color:#c4b9a7}
