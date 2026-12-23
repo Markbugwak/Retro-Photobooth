@@ -5,9 +5,9 @@ A responsive, retro-film inspired digital photobooth built with React and Vite.
 ## Features
 - Live camera preview with permission handling and front/back camera switching where supported
 - 3-second countdown and capture flow
-- Two-, three-, and four-photo strips
-- Original, vintage, black-and-white, golden-hour, and blue-hour filter effects
-- Film, Polaroid, kraft-paper, 2×2 grid, Christmas, New Year, and no-frame options
+- Two-, three-, and four-photo strips, or take 8 photos and pick your favorite 4
+- Ten filters, from vintage and golden hour to noir and disposable camera, shown live in the camera view
+- Film, Polaroid, kraft-paper, 2×2 grid, Christmas, New Year (strip or 2×2), and no-frame options
 - Editable caption
 - Download the completed strip as PNG or JPEG
 - Moving GIF made in the browser from the last two seconds of each countdown
