@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { CLIP_HEIGHT, CLIP_INTERVAL, CLIP_LENGTH, CLIP_WIDTH, makeGif } from './gif.js'
+import { HOLIDAY_FONTS, HOLIDAY_FRAMES, STRIP_WIDTH, canvasToBlob, renderStrip } from './strip.js'
 
 const FILTERS = [
   { id: 'original', name: 'Original' },
@@ -12,6 +14,8 @@ const FRAMES = [
   { id: 'polaroid', name: 'Polaroid' },
   { id: 'kraft', name: 'Kraft paper' },
   { id: 'grid', name: '2×2 Grid' },
+  { id: 'christmas', name: 'Christmas' },
+  { id: 'newyear', name: 'New Year' },
   { id: 'none', name: 'No frame' },
 ]
 
@@ -45,24 +49,28 @@ function applyFilter(imageData, filter) {
   return imageData
 }
 
-function filterImageData(source, filter) {
-  const canvas = document.createElement('canvas')
-  canvas.width = source.width
-  canvas.height = source.height
+function filterCanvas(canvas, filter) {
+  if (filter === 'original') return canvas
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
-  ctx.drawImage(source, 0, 0)
-  if (filter !== 'original') {
-    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height)
-    ctx.putImageData(applyFilter(pixels, filter), 0, 0)
-  }
-  return canvas.toDataURL('image/jpeg', 0.94)
+  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height)
+  ctx.putImageData(applyFilter(pixels, filter), 0, 0)
+  return canvas
 }
 
-function fitCover(ctx, image, x, y, width, height) {
-  const scale = Math.max(width / image.width, height / image.height)
-  const sourceWidth = width / scale
-  const sourceHeight = height / scale
-  ctx.drawImage(image, (image.width - sourceWidth) / 2, (image.height - sourceHeight) / 2, sourceWidth, sourceHeight, x, y, width, height)
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.download = filename
+  link.href = url
+  link.click()
+  window.setTimeout(function () { URL.revokeObjectURL(url) }, 60000)
+}
+
+function HolidayArt({ art, lettering }) {
+  return <svg className="holiday-art" viewBox={'0 0 ' + STRIP_WIDTH + ' ' + art.height} style={art.overlap ? { marginTop: -art.overlap / STRIP_WIDTH * 100 + '%' } : undefined}>
+    <image href={art.src} width={STRIP_WIDTH} height={art.height} />
+    {lettering.map(function (line, index) { return <text key={index} x={STRIP_WIDTH / 2} y={line.y} textAnchor="middle" fill={line.color} fontFamily={line.family || HOLIDAY_FONTS.serif} fontStyle={line.style} fontWeight={line.weight} fontSize={line.size}>{line.text}</text> })}
+  </svg>
 }
 
 export default function App() {
@@ -70,6 +78,7 @@ export default function App() {
   const streamRef = useRef(null)
   const timersRef = useRef([])
   const captureLockRef = useRef(false)
+  const clipRef = useRef({ timer: null, frames: [] })
   const [cameraOn, setCameraOn] = useState(false)
   const [cameraError, setCameraError] = useState('')
   const [photos, setPhotos] = useState([])
@@ -89,6 +98,9 @@ export default function App() {
   const [confirmReset, setConfirmReset] = useState(false)
   const [mirrorSaved, setMirrorSaved] = useState(true)
   const [helpOpen, setHelpOpen] = useState(false)
+  const [gif, setGif] = useState(null)
+  const [gifStatus, setGifStatus] = useState('idle')
+  const [gifPlaying, setGifPlaying] = useState(function () { return !window.matchMedia('(prefers-reduced-motion: reduce)').matches })
   const [feedbackRating, setFeedbackRating] = useState(5)
   const [feedbackType, setFeedbackType] = useState('Suggestion')
   const [feedbackMessage, setFeedbackMessage] = useState('')
@@ -96,13 +108,22 @@ export default function App() {
   const [feedbackError, setFeedbackError] = useState('')
   const [feedbackStatus, setFeedbackStatus] = useState('idle')
 
+  // Stops recording and hands back the moments leading up to now.
+  const endClip = useCallback(function () {
+    const frames = clipRef.current.frames
+    window.clearInterval(clipRef.current.timer)
+    clipRef.current = { timer: null, frames: [] }
+    return frames
+  }, [])
+
   const clearTimers = useCallback(function () {
+    endClip()
     timersRef.current.forEach(function (timer) { window.clearTimeout(timer) })
     timersRef.current = []
     captureLockRef.current = false
     setCountdown(null)
     setShooting(false)
-  }, [])
+  }, [endClip])
 
   const later = useCallback(function (fn, ms) {
     const id = window.setTimeout(function () {
@@ -193,10 +214,11 @@ export default function App() {
 
   useEffect(function () {
     return function () {
+      endClip()
       timersRef.current.forEach(function (timer) { window.clearTimeout(timer) })
       if (streamRef.current) streamRef.current.getTracks().forEach(function (track) { track.stop() })
     }
-  }, [])
+  }, [endClip])
 
   useEffect(function () {
     if (cameraOn && videoRef.current && streamRef.current && videoRef.current.srcObject !== streamRef.current) {
@@ -205,14 +227,48 @@ export default function App() {
     }
   }, [cameraOn])
 
-  const captureOne = useCallback(function () {
+  // Rebuild the GIF whenever the photos or their look change, but never while the camera is counting down.
+  useEffect(function () {
+    if (shooting) return
+    if (!photos.length) {
+      setGif(null)
+      setGifStatus('idle')
+      return
+    }
+    let cancelled = false
+    setGifStatus('working')
+    const timer = window.setTimeout(async function () {
+      try {
+        const result = await makeGif({ photos: photos, frame: frame, caption: caption, isCancelled: function () { return cancelled } })
+        if (cancelled || !result) return
+        setGif({ ...result, url: URL.createObjectURL(result.blob) })
+        setGifStatus('ready')
+      } catch (_) {
+        if (cancelled) return
+        setGif(null)
+        setGifStatus('error')
+      }
+    }, 350)
+    return function () {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [photos, frame, caption, shooting])
+
+  useEffect(function () {
+    if (!gif) return
+    return function () { URL.revokeObjectURL(gif.url) }
+  }, [gif])
+
+  // Draws the current camera view, cropped to 4:3 and mirrored like the saved photo.
+  const grabFrame = useCallback(function (width, height) {
     const video = videoRef.current
-    if (!video || !video.videoWidth || !video.videoHeight || !streamRef.current) return false
+    if (!video || !video.videoWidth || !video.videoHeight || !streamRef.current) return null
     const canvas = document.createElement('canvas')
-    const ratio = 4 / 3
-    canvas.width = 960
-    canvas.height = 720
+    canvas.width = width
+    canvas.height = height
     const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    const ratio = 4 / 3
     const sourceRatio = video.videoWidth / video.videoHeight
     let sx = 0, sy = 0, sw = video.videoWidth, sh = video.videoHeight
     if (sourceRatio > ratio) {
@@ -223,16 +279,40 @@ export default function App() {
       sy = (video.videoHeight - sh) * (window.matchMedia('(max-width: 700px)').matches ? 0.5 : 0.38)
     }
     if (facing === 'user' && mirrorSaved) {
-      ctx.translate(canvas.width, 0)
+      ctx.translate(width, 0)
       ctx.scale(-1, 1)
     }
-    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height)
-    const rawCanvas = document.createElement('canvas')
-    rawCanvas.width = canvas.width
-    rawCanvas.height = canvas.height
-    rawCanvas.getContext('2d').drawImage(canvas, 0, 0)
-    const src = filterImageData(rawCanvas, filter)
-    const photo = { id: String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8), src: src, rawSrc: rawCanvas.toDataURL('image/jpeg', 0.94) }
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, width, height)
+    return canvas
+  }, [facing, mirrorSaved])
+
+  // Records small frames during the countdown, keeping only the last couple of seconds for the GIF.
+  const beginClip = useCallback(function () {
+    endClip()
+    const clip = { timer: null, frames: [] }
+    clip.timer = window.setInterval(function () {
+      const canvas = grabFrame(CLIP_WIDTH, CLIP_HEIGHT)
+      if (!canvas) return
+      const now = performance.now()
+      clip.frames = clip.frames.filter(function (item) { return now - item.at < CLIP_LENGTH })
+      clip.frames.push({ canvas: filterCanvas(canvas, filter), at: now })
+    }, CLIP_INTERVAL)
+    clipRef.current = clip
+  }, [endClip, filter, grabFrame])
+
+  const takePhoto = useCallback(function () {
+    const clip = endClip()
+    const canvas = grabFrame(960, 720)
+    if (!canvas) return null
+    const rawSrc = canvas.toDataURL('image/jpeg', 0.94)
+    const src = filter === 'original' ? rawSrc : filterCanvas(canvas, filter).toDataURL('image/jpeg', 0.94)
+    return { src: src, rawSrc: rawSrc, clip: clip }
+  }, [endClip, filter, grabFrame])
+
+  const captureOne = useCallback(function () {
+    const shot = takePhoto()
+    if (!shot) return false
+    const photo = { id: String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8), ...shot }
     setPhotos(function (current) {
       if (current.length >= slots) return current
       return current.concat(photo)
@@ -240,7 +320,7 @@ export default function App() {
     setFlash(true)
     later(function () { setFlash(false) }, 140)
     return true
-  }, [facing, filter, later, mirrorSaved, slots])
+  }, [later, slots, takePhoto])
 
   const runSequence = useCallback(function (remaining) {
     // startCapture owns the capture lock for the entire sequence, so do not
@@ -259,6 +339,7 @@ export default function App() {
       return
     }
     setCountdown(timerSeconds)
+    beginClip()
     const tick = function (value) {
       if (!streamRef.current) {
         clearTimers()
@@ -294,7 +375,7 @@ export default function App() {
       }
     }
     later(function () { tick(timerSeconds) }, 1000)
-  }, [autoSequence, captureOne, clearTimers, later, timerSeconds])
+  }, [autoSequence, beginClip, captureOne, clearTimers, later, timerSeconds])
 
   const startCapture = function () {
     if (!cameraOn || captureLockRef.current || photos.length >= slots) return
@@ -322,6 +403,7 @@ export default function App() {
     captureLockRef.current = true
     setShooting(true)
     setCountdown(timerSeconds)
+    beginClip()
     const tick = function (value) {
       if (!streamRef.current) { clearTimers(); return }
       if (value > 1) {
@@ -330,19 +412,9 @@ export default function App() {
       } else {
         setCountdown('SMILE!')
         later(function () {
-          const video = videoRef.current
-          if (!video || !video.videoWidth) { clearTimers(); return }
-          const canvas = document.createElement('canvas')
-          canvas.width = 960; canvas.height = 720
-          const ctx = canvas.getContext('2d', { willReadFrequently: true })
-          const ratio = 4 / 3, sourceRatio = video.videoWidth / video.videoHeight
-          let sx = 0, sy = 0, sw = video.videoWidth, sh = video.videoHeight
-          if (sourceRatio > ratio) { sw = video.videoHeight * ratio; sx = (video.videoWidth - sw) / 2 }
-          else { sh = video.videoWidth / ratio; sy = (video.videoHeight - sh) * (window.matchMedia('(max-width: 700px)').matches ? 0.5 : 0.38) }
-          if (facing === 'user' && mirrorSaved) { ctx.translate(canvas.width, 0); ctx.scale(-1, 1) }
-          ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height)
-          const src = filterImageData(canvas, filter)
-          setPhotos(function (current) { return current.map(function (photo, index) { return index === targetIndex ? { id: photo.id, src: src, rawSrc: canvas.toDataURL('image/jpeg', 0.94) } : photo }) })
+          const shot = takePhoto()
+          if (!shot) { clearTimers(); return }
+          setPhotos(function (current) { return current.map(function (photo, index) { return index === targetIndex ? { id: photo.id, ...shot } : photo }) })
           setFlash(true)
           later(function () { setFlash(false) }, 140)
           setCountdown(null); setShooting(false); captureLockRef.current = false
@@ -367,115 +439,42 @@ export default function App() {
     setSlots(count)
   }
 
-  const downloadStrip = function (type) {
+  const downloadStrip = async function (type) {
     if (!photos.length) return
-    const isGrid = frame === 'grid'
-    const width = 720
-    const pad = frame === 'polaroid' ? 28 : frame === 'none' ? 0 : 34
-    const gap = isGrid ? 14 : 12
-    const photoWidth = isGrid ? (width - pad * 2 - gap) / 2 : width - pad * 2
-    const photoHeight = isGrid ? photoWidth : Math.round(photoWidth * 3 / 4)
-    const captionHeight = caption.trim() ? (isGrid ? 76 : 74) : (isGrid ? 28 : 20)
-    const height = isGrid
-      ? pad * 2 + photoHeight * 2 + gap + captionHeight
-      : pad * 2 + photos.length * photoHeight + (photos.length - 1) * gap + captionHeight
-    const canvas = document.createElement('canvas')
-    canvas.width = width; canvas.height = height
-    const ctx = canvas.getContext('2d')
-    const backgrounds = { film: '#25231e', polaroid: '#f5f0e5', kraft: '#c3a57e', grid: '#f5f0e5', none: '#25231e' }
-    ctx.fillStyle = backgrounds[frame]
-    ctx.fillRect(0, 0, width, height)
-    const drawPhoto = function (index) {
-      if (index >= photos.length) {
-        if (caption.trim()) {
-          ctx.fillStyle = frame === 'film' || frame === 'none' ? '#e8dfc9' : '#37312a'
-          ctx.textAlign = 'center'
-          ctx.font = '500 18px monospace'
-          ctx.fillText(caption.trim().slice(0, 48), width / 2, height - (frame === 'film' ? 30 : 26), width - 30)
-        }
-        if (frame === 'film') {
-          ctx.fillStyle = '#e8dfc9'
-          ctx.textAlign = 'center'
-          ctx.font = '10px monospace'
-          ctx.fillText('AFTERGLOW  •  400 ISO  •  ' + new Date().toLocaleDateString(), width / 2, height - 8, width - 30)
-        }
-        const link = document.createElement('a')
-        link.download = 'afterglow-photobooth.' + type
-        link.href = canvas.toDataURL(type === 'jpeg' ? 'image/jpeg' : 'image/png', 0.95)
-        link.click()
-        setNotice(isGrid ? 'Your 2×2 keepsake is ready to keep.' : 'Your strip is ready to keep.')
-        return
-      }
-      const photo = photos[index]
-      const img = new Image()
-      img.onload = function () {
-        let x, y
-        if (isGrid) {
-          x = pad + (index % 2) * (photoWidth + gap)
-          y = pad + Math.floor(index / 2) * (photoHeight + gap)
-          fitCover(ctx, img, x, y, photoWidth, photoHeight)
-        } else {
-          x = pad
-          y = pad + index * (photoHeight + gap)
-          ctx.drawImage(img, x, y, photoWidth, photoHeight)
-        }
-        if (frame === 'film') {
-          ctx.fillStyle = '#e8dfc9'
-          const hole = 6, step = 32
-          for (let dot = 0; dot < Math.ceil(photoHeight / step); dot++) {
-            const cy = y + 12 + dot * step
-            ctx.fillRect(8, cy, hole, 12)
-            ctx.fillRect(width - 14, cy, hole, 12)
-          }
-        }
-        drawPhoto(index + 1)
-      }
-      img.onerror = function () { setNotice('One photo could not be prepared. Please try downloading again.') }
-      img.src = photo.src
+    try {
+      const canvas = await renderStrip({ photos: photos, frame: frame, caption: caption })
+      const blob = await canvasToBlob(canvas, type === 'jpeg' ? 'image/jpeg' : 'image/png', 0.95)
+      saveBlob(blob, 'afterglow-photobooth.' + type)
+      setNotice(frame === 'grid' ? 'Your 2×2 keepsake is ready to keep.' : 'Your strip is ready to keep.')
+    } catch (_) {
+      setNotice('One photo could not be prepared. Please try downloading again.')
     }
-    drawPhoto(0)
   }
 
-  const shareStrip = async function () {
+  const shareFile = async function (file, title) {
     if (!navigator.share || !navigator.canShare) {
       setNotice('Sharing is not supported in this browser. Use Download instead.')
       return
     }
+    try {
+      if (navigator.canShare({ files: [file] })) await navigator.share({ files: [file], title: title })
+      else setNotice('Sharing this image is not supported here. Use Download instead.')
+    } catch (error) { if (error.name !== 'AbortError') setNotice('Could not open the share sheet. Try Download instead.') }
+  }
+
+  const shareStrip = async function () {
     const type = downloadType === 'jpeg' ? 'image/jpeg' : 'image/png'
-    const canvas = document.createElement('canvas')
-    const isGrid = frame === 'grid'
-    const width = 720, pad = frame === 'none' ? 0 : 30, gap = isGrid ? 14 : 12
-    const photoWidth = isGrid ? (width - pad * 2 - gap) / 2 : width - pad * 2
-    const photoHeight = isGrid ? photoWidth : Math.round(photoWidth * 3 / 4)
-    canvas.width = width; canvas.height = isGrid ? pad * 2 + photoHeight * 2 + gap + 76 : pad * 2 + photos.length * photoHeight + Math.max(0, photos.length - 1) * gap + 70
-    const ctx = canvas.getContext('2d')
-    ctx.fillStyle = frame === 'polaroid' ? '#f5f0e5' : frame === 'kraft' ? '#c3a57e' : '#25231e'
-    ctx.fillRect(0, 0, canvas.width, canvas.height)
-    let index = 0
-    const drawNext = function () {
-      if (index >= photos.length) {
-        ctx.fillStyle = frame === 'polaroid' || frame === 'kraft' ? '#37312a' : '#e8dfc9'
-        ctx.textAlign = 'center'; ctx.font = '500 18px monospace'
-        ctx.fillText(caption.trim(), width / 2, canvas.height - 25, width - 30)
-        canvas.toBlob(async function (blob) {
-          if (!blob) return
-          const file = new File([blob], 'afterglow-photobooth.' + (downloadType === 'jpeg' ? 'jpg' : 'png'), { type: type })
-          try {
-            if (navigator.canShare({ files: [file] })) await navigator.share({ files: [file], title: 'My Afterglow photo strip' })
-            else setNotice('Sharing this image is not supported here. Use Download instead.')
-          } catch (error) { if (error.name !== 'AbortError') setNotice('Could not open the share sheet. Try Download instead.') }
-        }, type)
-        return
-      }
-      const img = new Image()
-      img.onload = function () {
-        if (isGrid) fitCover(ctx, img, pad + (index % 2) * (photoWidth + gap), pad + Math.floor(index / 2) * (photoHeight + gap), photoWidth, photoHeight)
-        else ctx.drawImage(img, pad, pad + index * (photoHeight + gap), photoWidth, photoHeight)
-        index++; drawNext()
-      }
-      img.src = photos[index].src
+    try {
+      const canvas = await renderStrip({ photos: photos, frame: frame, caption: caption })
+      const blob = await canvasToBlob(canvas, type, 0.95)
+      await shareFile(new File([blob], 'afterglow-photobooth.' + (downloadType === 'jpeg' ? 'jpg' : 'png'), { type: type }), 'My Afterglow photo strip')
+    } catch (_) {
+      setNotice('One photo could not be prepared. Please try sharing again.')
     }
-    drawNext()
+  }
+
+  const shareGif = function () {
+    shareFile(new File([gif.blob], 'afterglow-photobooth.gif', { type: 'image/gif' }), 'My Afterglow GIF')
   }
 
   const scrollToBooth = function (start) {
@@ -526,6 +525,8 @@ export default function App() {
   }
 
   const allSlotsFilled = photos.length >= slots
+  const holiday = HOLIDAY_FRAMES[frame]
+  const gifReady = gifStatus === 'ready' && !shooting
 
   return (
     <div className="app-shell" id="top">
@@ -562,7 +563,7 @@ export default function App() {
             <article className="how-to-step"><span className="how-to-number">01</span><span className="how-to-icon">◎</span><h3>Set the scene</h3><p>Find a bright spot, place your device steadily, and gather everyone in the frame.</p></article>
             <article className="how-to-step"><span className="how-to-number">02</span><span className="how-to-icon">▣</span><h3>Allow your camera</h3><p>Tap <strong>Turn On Camera</strong> and allow access when your browser asks. If blocked, check the site’s camera permission and retry.</p></article>
             <article className="how-to-step"><span className="how-to-number">03</span><span className="how-to-icon">✳</span><h3>Make it yours</h3><p>Pick a film mood, frame style, strip size, and optional caption. Choose a countdown, then tap <strong>Start Photo Sequence</strong>.</p></article>
-            <article className="how-to-step"><span className="how-to-number">04</span><span className="how-to-icon">↻</span><h3>Keep the good stuff</h3><p>Retake or remove any photo, then download your finished strip. Your photos stay on your device unless you choose to share them.</p></article>
+            <article className="how-to-step"><span className="how-to-number">04</span><span className="how-to-icon">↻</span><h3>Keep the good stuff</h3><p>Retake or remove any photo, then download your finished strip or moving GIF. Your photos stay on your device unless you choose to share them.</p></article>
           </div>
           <div className="how-to-footer"><span><strong>Little tip:</strong> Auto-take remaining photos is on by default. Turn it off if you want to take one photo at a time.</span><button className="how-to-jump" onClick={function () { scrollToBooth(false) }}>LET’S MAKE A STRIP <span>↓</span></button></div>
         </section>
@@ -579,8 +580,8 @@ export default function App() {
                 <li><span>01</span><div><strong>Turn on your camera</strong><p>Tap <b>Turn On Camera</b> and allow camera permission in your browser.</p></div></li>
                 <li><span>02</span><div><strong>Choose your look</strong><p>Pick a film mood, frame, strip size, and optional caption from the controls.</p></div></li>
                 <li><span>03</span><div><strong>Get into position</strong><p>Check the live preview, find good light, then choose a 3, 5, or 10-second countdown.</p></div></li>
-                <li><span>04</span><div><strong>Take your photos</strong><p>Tap <b>Start Photo Sequence</b>. Auto-take captures the remaining frames; turn it off to take one at a time.</p></div></li>
-                <li><span>05</span><div><strong>Save your keepsake</strong><p>Use ↻ to retake or × to remove a frame, then download your finished strip.</p></div></li>
+                <li><span>04</span><div><strong>Take your photos</strong><p>Tap <b>Start Photo Sequence</b>. Auto-take captures the remaining frames; turn it off to take one at a time. Keep moving during the countdown: the last two seconds before each photo become your GIF.</p></div></li>
+                <li><span>05</span><div><strong>Save your keepsake</strong><p>Use ↻ to retake or × to remove a frame, then download your finished strip or moving GIF.</p></div></li>
               </ol>
               <div className="help-note"><strong>Good to know</strong><p>Your photos stay in this browser on your device. Download your strip before closing or refreshing the page to keep a copy.</p></div>
               <button className="primary-button help-done" onClick={function () { setHelpOpen(false) }}>GOT IT — LET’S GO <span>↗</span></button>
@@ -623,9 +624,20 @@ export default function App() {
           <div className="result-section" id="keepsake">
             <div className="result-heading"><div><p className="eyebrow">✳ THE LITTLE THINGS, DEVELOPED</p><h3>{allSlotsFilled ? 'Your strip is ready' : 'Your keepsake'}<span>.</span></h3></div><span className="result-count">{photos.length} / {slots} PHOTOS</span></div>
             <div className="result-layout">
-              <div className="strip-stage"><div className="photo-strip frame-preview" data-frame={frame}>
-                {photos.length === 0 ? <div className="empty-strip"><span>✳</span><p>YOUR MEMORIES<br />WILL LIVE HERE</p><small>TAKE YOUR FIRST PHOTO TO BEGIN</small></div> : photos.map(function (photo, index) { return <div className="strip-photo" key={photo.id}><img src={photo.src} alt={'Photobooth photo ' + (index + 1)} /><span className="photo-index">{String(index + 1).padStart(2, '0')}</span><div className="photo-tools"><button aria-label={'Retake photo ' + (index + 1)} title="Retake this photo" disabled={!cameraOn || shooting} onClick={function () { retakePhoto(photo.id) }}>↻</button><button aria-label={'Delete photo ' + (index + 1)} title="Delete this photo" onClick={function () { removePhoto(photo.id) }}>×</button></div></div> })}{photos.length > 0 && <div className="strip-caption">{caption}</div>}
-              </div></div>
+              <div className="strip-stage"><div className="photo-strip frame-preview" data-frame={frame} style={holiday && { backgroundColor: holiday.background, backgroundImage: 'url("' + holiday.side + '")' }}>
+                {holiday && <HolidayArt art={holiday.top} lettering={holiday.lettering} />}
+                {photos.length === 0 ? <div className="empty-strip"><span>✳</span><p>YOUR MEMORIES<br />WILL LIVE HERE</p><small>TAKE YOUR FIRST PHOTO TO BEGIN</small></div> : photos.map(function (photo, index) { return <div className="strip-photo" key={photo.id}><img src={photo.src} alt={'Photobooth photo ' + (index + 1)} /><span className="photo-index">{String(index + 1).padStart(2, '0')}</span><div className="photo-tools"><button aria-label={'Retake photo ' + (index + 1)} title="Retake this photo" disabled={!cameraOn || shooting} onClick={function () { retakePhoto(photo.id) }}>↻</button><button aria-label={'Delete photo ' + (index + 1)} title="Delete this photo" onClick={function () { removePhoto(photo.id) }}>×</button></div></div> })}{holiday ? <HolidayArt art={holiday.bottom} lettering={[{ ...holiday.caption, text: caption, weight: 500, family: HOLIDAY_FONTS.mono }]} /> : photos.length > 0 && <div className="strip-caption">{caption}</div>}
+              </div>
+              {photos.length > 0 && <figure className="gif-card">
+                <div className="gif-screen" aria-busy={gifStatus === 'working'}>
+                  {gif ? <img src={gifPlaying ? gif.url : gif.poster} width={gif.width} height={gif.height} alt="Moving GIF of the moments before each photo" /> : <p>{gifStatus === 'error' ? 'We couldn’t make your GIF. Change the frame or retake a photo to try again.' : 'Making your GIF…'}</p>}
+                  {gif && <button className="gif-toggle" onClick={function () { setGifPlaying(!gifPlaying) }} aria-label={gifPlaying ? 'Pause GIF' : 'Play GIF'} title={gifPlaying ? 'Pause' : 'Play'}><svg viewBox="0 0 16 16" aria-hidden="true"><path d={gifPlaying ? 'M4 3h3v10H4zM9 3h3v10H9z' : 'M5 3l8 5-8 5z'} /></svg></button>}
+                </div>
+                <figcaption>THE MOMENTS IN BETWEEN</figcaption>
+                <button className="secondary-button" disabled={!gifReady} onClick={function () { saveBlob(gif.blob, 'afterglow-photobooth.gif'); setNotice('Your GIF is ready to keep.') }}>{gifStatus === 'working' ? 'MAKING YOUR GIF…' : 'DOWNLOAD GIF ↓'}</button>
+                {typeof navigator !== 'undefined' && navigator.share && <button className="secondary-button" disabled={!gifReady} onClick={shareGif}>SHARE GIF ↗</button>}
+              </figure>}
+              </div>
               <div className="download-card"><span className="download-icon">↘</span><p className="eyebrow">A MEMORY TO KEEP</p><h4>{allSlotsFilled ? 'A little piece of today.' : 'Ready when you are.'}</h4><p className="download-description">Your photos stay in this browser. Retake or remove a frame any time before saving your strip.</p>
                 <button className="primary-button download-button" disabled={!photos.length} onClick={function () { downloadStrip(downloadType) }}>DOWNLOAD YOUR STRIP <span>↓</span></button>
                 <button className="format-link" onClick={function () { setDownloadType(downloadType === 'png' ? 'jpeg' : 'png') }}>Format: {downloadType.toUpperCase()} · change</button>
