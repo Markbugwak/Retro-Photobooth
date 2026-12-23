@@ -1,60 +1,30 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import LiveView from './LiveView.jsx'
+import StripPreview from './StripPreview.jsx'
+import { FILTERS, filterCanvas } from './filters.js'
 import { CLIP_HEIGHT, CLIP_INTERVAL, CLIP_LENGTH, CLIP_WIDTH, makeGif } from './gif.js'
-import { HOLIDAY_FONTS, HOLIDAY_FRAMES, STRIP_WIDTH, canvasToBlob, renderStrip } from './strip.js'
+import { FRAMES, canvasToBlob, isGridFrame, renderStrip } from './strip.js'
 
-const FILTERS = [
-  { id: 'original', name: 'Original' },
-  { id: 'vintage', name: 'Vintage' },
-  { id: 'mono', name: 'B&W' },
-  { id: 'golden', name: 'Golden hour' },
-  { id: 'blue', name: 'Blue hour' },
-]
-const FRAMES = [
-  { id: 'film', name: 'Film' },
-  { id: 'polaroid', name: 'Polaroid' },
-  { id: 'kraft', name: 'Kraft paper' },
-  { id: 'grid', name: '2×2 Grid' },
-  { id: 'christmas', name: 'Christmas' },
-  { id: 'newyear', name: 'New Year' },
-  { id: 'none', name: 'No frame' },
+// `shots` is how many photos the booth takes, `keep` is how many end up on the strip.
+const SIZES = [
+  { id: '2', name: '2 photos', shots: 2, keep: 2 },
+  { id: '3', name: '3 photos', shots: 3, keep: 3 },
+  { id: '4', name: '4 photos', shots: 4, keep: 4 },
+  { id: 'pick', name: 'Take 8,\npick 4', shots: 8, keep: 4 }
 ]
 
-function applyFilter(imageData, filter) {
-  const data = imageData.data
-  for (let i = 0; i < data.length; i += 4) {
-    let r = data[i], g = data[i + 1], b = data[i + 2]
-    if (filter === 'mono') {
-      const y = 0.299 * r + 0.587 * g + 0.114 * b
-      r = g = b = y * 1.06
-    } else if (filter === 'vintage') {
-      const nr = 0.393 * r + 0.769 * g + 0.189 * b
-      const ng = 0.349 * r + 0.686 * g + 0.168 * b
-      const nb = 0.272 * r + 0.534 * g + 0.131 * b
-      r = nr * 0.92 + r * 0.08
-      g = ng * 0.92 + g * 0.08
-      b = nb * 0.92 + b * 0.08
-    } else if (filter === 'golden') {
-      r = r * 1.08 + 10
-      g = g * 1.015 + 3
-      b = b * 0.88 - 2
-    } else if (filter === 'blue') {
-      r = r * 0.88 - 2
-      g = g * 1.01 + 2
-      b = b * 1.12 + 9
-    }
-    data[i] = Math.max(0, Math.min(255, r))
-    data[i + 1] = Math.max(0, Math.min(255, g))
-    data[i + 2] = Math.max(0, Math.min(255, b))
+// The part of the camera picture that becomes a 4:3 photo.
+function getCrop(video) {
+  const ratio = 4 / 3
+  let x = 0, y = 0, width = video.videoWidth, height = video.videoHeight
+  if (width / height > ratio) {
+    width = height * ratio
+    x = (video.videoWidth - width) / 2
+  } else {
+    height = width / ratio
+    y = (video.videoHeight - height) * (window.matchMedia('(max-width: 700px)').matches ? 0.5 : 0.38)
   }
-  return imageData
-}
-
-function filterCanvas(canvas, filter) {
-  if (filter === 'original') return canvas
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })
-  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height)
-  ctx.putImageData(applyFilter(pixels, filter), 0, 0)
-  return canvas
+  return { x, y, width, height }
 }
 
 function saveBlob(blob, filename) {
@@ -66,13 +36,6 @@ function saveBlob(blob, filename) {
   window.setTimeout(function () { URL.revokeObjectURL(url) }, 60000)
 }
 
-function HolidayArt({ art, lettering }) {
-  return <svg className="holiday-art" viewBox={'0 0 ' + STRIP_WIDTH + ' ' + art.height} style={art.overlap ? { marginTop: -art.overlap / STRIP_WIDTH * 100 + '%' } : undefined}>
-    <image href={art.src} width={STRIP_WIDTH} height={art.height} />
-    {lettering.map(function (line, index) { return <text key={index} x={STRIP_WIDTH / 2} y={line.y} textAnchor="middle" fill={line.color} fontFamily={line.family || HOLIDAY_FONTS.serif} fontStyle={line.style} fontWeight={line.weight} fontSize={line.size}>{line.text}</text> })}
-  </svg>
-}
-
 export default function App() {
   const videoRef = useRef(null)
   const streamRef = useRef(null)
@@ -82,7 +45,9 @@ export default function App() {
   const [cameraOn, setCameraOn] = useState(false)
   const [cameraError, setCameraError] = useState('')
   const [photos, setPhotos] = useState([])
-  const [slots, setSlots] = useState(4)
+  const [sizeId, setSizeId] = useState('4')
+  const [picks, setPicks] = useState([])
+  const [pickNotice, setPickNotice] = useState('')
   const [filter, setFilter] = useState('vintage')
   const [frame, setFrame] = useState('film')
   const [caption, setCaption] = useState('A LITTLE MOMENT, FOREVER.')
@@ -107,6 +72,20 @@ export default function App() {
   const [feedbackName, setFeedbackName] = useState('')
   const [feedbackError, setFeedbackError] = useState('')
   const [feedbackStatus, setFeedbackStatus] = useState('idle')
+
+  const size = SIZES.find(function (item) { return item.id === sizeId })
+  const slots = size.shots
+  const picking = size.shots > size.keep
+  // The photos on the final strip: everything taken, or the chosen favorites in the order they were tapped.
+  const stripPhotos = useMemo(function () {
+    if (!picking) return photos
+    return picks.map(function (id) { return photos.find(function (photo) { return photo.id === id }) }).filter(Boolean)
+  }, [photos, picks, picking])
+  const allShotsTaken = photos.length >= slots
+  const stripReady = stripPhotos.length >= size.keep
+  const picksLeft = size.keep - stripPhotos.length
+  // In pick mode, saving waits for the full set of favorites.
+  const canSave = stripPhotos.length > 0 && (!picking || stripReady)
 
   // Stops recording and hands back the moments leading up to now.
   const endClip = useCallback(function () {
@@ -230,7 +209,7 @@ export default function App() {
   // Rebuild the GIF whenever the photos or their look change, but never while the camera is counting down.
   useEffect(function () {
     if (shooting) return
-    if (!photos.length) {
+    if (!canSave) {
       setGif(null)
       setGifStatus('idle')
       return
@@ -239,7 +218,7 @@ export default function App() {
     setGifStatus('working')
     const timer = window.setTimeout(async function () {
       try {
-        const result = await makeGif({ photos: photos, frame: frame, caption: caption, isCancelled: function () { return cancelled } })
+        const result = await makeGif({ photos: stripPhotos, frame: frame, caption: caption, isCancelled: function () { return cancelled } })
         if (cancelled || !result) return
         setGif({ ...result, url: URL.createObjectURL(result.blob) })
         setGifStatus('ready')
@@ -253,7 +232,7 @@ export default function App() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [photos, frame, caption, shooting])
+  }, [stripPhotos, canSave, frame, caption, shooting])
 
   useEffect(function () {
     if (!gif) return
@@ -268,21 +247,12 @@ export default function App() {
     canvas.width = width
     canvas.height = height
     const ctx = canvas.getContext('2d', { willReadFrequently: true })
-    const ratio = 4 / 3
-    const sourceRatio = video.videoWidth / video.videoHeight
-    let sx = 0, sy = 0, sw = video.videoWidth, sh = video.videoHeight
-    if (sourceRatio > ratio) {
-      sw = video.videoHeight * ratio
-      sx = (video.videoWidth - sw) / 2
-    } else {
-      sh = video.videoWidth / ratio
-      sy = (video.videoHeight - sh) * (window.matchMedia('(max-width: 700px)').matches ? 0.5 : 0.38)
-    }
+    const crop = getCrop(video)
     if (facing === 'user' && mirrorSaved) {
       ctx.translate(width, 0)
       ctx.scale(-1, 1)
     }
-    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, width, height)
+    ctx.drawImage(video, crop.x, crop.y, crop.width, crop.height, 0, 0, width, height)
     return canvas
   }, [facing, mirrorSaved])
 
@@ -295,7 +265,7 @@ export default function App() {
       if (!canvas) return
       const now = performance.now()
       clip.frames = clip.frames.filter(function (item) { return now - item.at < CLIP_LENGTH })
-      clip.frames.push({ canvas: filterCanvas(canvas, filter), at: now })
+      clip.frames.push({ canvas: filterCanvas(canvas, filter, { grain: false }), at: now })
     }, CLIP_INTERVAL)
     clipRef.current = clip
   }, [endClip, filter, grabFrame])
@@ -304,9 +274,7 @@ export default function App() {
     const clip = endClip()
     const canvas = grabFrame(960, 720)
     if (!canvas) return null
-    const rawSrc = canvas.toDataURL('image/jpeg', 0.94)
-    const src = filter === 'original' ? rawSrc : filterCanvas(canvas, filter).toDataURL('image/jpeg', 0.94)
-    return { src: src, rawSrc: rawSrc, clip: clip }
+    return { src: filterCanvas(canvas, filter).toDataURL('image/jpeg', 0.94), clip: clip }
   }, [endClip, filter, grabFrame])
 
   const captureOne = useCallback(function () {
@@ -378,7 +346,7 @@ export default function App() {
   }, [autoSequence, beginClip, captureOne, clearTimers, later, timerSeconds])
 
   const startCapture = function () {
-    if (!cameraOn || captureLockRef.current || photos.length >= slots) return
+    if (!cameraOn || captureLockRef.current || allShotsTaken) return
     captureLockRef.current = true
     setShooting(true)
     runSequence(autoSequence ? slots - photos.length : 1)
@@ -427,25 +395,51 @@ export default function App() {
   const resetPhotos = function () {
     clearTimers()
     setPhotos([])
+    setPicks([])
+    setPickNotice('')
     setConfirmReset(false)
     setNotice('Fresh roll, fresh memories.')
   }
 
-  const chooseSlots = function (count) {
-    if (count < photos.length) {
-      setNotice('Remove a photo first if you want a shorter strip. Your photos were not deleted.')
+  const chooseSize = function (next) {
+    if (next.shots < photos.length) {
+      setNotice(picking ? 'You’ve already taken ' + photos.length + ' photos. Start a fresh roll to change the strip size.' : 'Remove a photo first if you want a shorter strip. Your photos were not deleted.')
       return
     }
-    setSlots(count)
+    setPicks([])
+    setPickNotice('')
+    setSizeId(next.id)
   }
 
+  const togglePick = function (id) {
+    if (picks.includes(id)) {
+      setPicks(picks.filter(function (pick) { return pick !== id }))
+      setPickNotice('')
+    } else if (picks.length >= size.keep) {
+      setPickNotice('You already have ' + size.keep + '. Tap a chosen photo to swap it out.')
+    } else {
+      setPicks(picks.concat(id))
+      setPickNotice('')
+    }
+  }
+
+  const scrollToPicker = function () {
+    document.getElementById('picker')?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
+  }
+
+  // Once the eighth photo lands, bring the photographer to the choosing part.
+  const pickReady = picking && allShotsTaken
+  useEffect(function () {
+    if (pickReady) scrollToPicker()
+  }, [pickReady])
+
   const downloadStrip = async function (type) {
-    if (!photos.length) return
+    if (!canSave) return
     try {
-      const canvas = await renderStrip({ photos: photos, frame: frame, caption: caption })
+      const canvas = await renderStrip({ photos: stripPhotos, frame: frame, caption: caption })
       const blob = await canvasToBlob(canvas, type === 'jpeg' ? 'image/jpeg' : 'image/png', 0.95)
       saveBlob(blob, 'afterglow-photobooth.' + type)
-      setNotice(frame === 'grid' ? 'Your 2×2 keepsake is ready to keep.' : 'Your strip is ready to keep.')
+      setNotice(isGridFrame(frame) ? 'Your 2×2 keepsake is ready to keep.' : 'Your strip is ready to keep.')
     } catch (_) {
       setNotice('One photo could not be prepared. Please try downloading again.')
     }
@@ -465,7 +459,7 @@ export default function App() {
   const shareStrip = async function () {
     const type = downloadType === 'jpeg' ? 'image/jpeg' : 'image/png'
     try {
-      const canvas = await renderStrip({ photos: photos, frame: frame, caption: caption })
+      const canvas = await renderStrip({ photos: stripPhotos, frame: frame, caption: caption })
       const blob = await canvasToBlob(canvas, type, 0.95)
       await shareFile(new File([blob], 'afterglow-photobooth.' + (downloadType === 'jpeg' ? 'jpg' : 'png'), { type: type }), 'My Afterglow photo strip')
     } catch (_) {
@@ -524,8 +518,6 @@ export default function App() {
     }
   }
 
-  const allSlotsFilled = photos.length >= slots
-  const holiday = HOLIDAY_FRAMES[frame]
   const gifReady = gifStatus === 'ready' && !shooting
 
   return (
@@ -578,7 +570,7 @@ export default function App() {
               <p className="help-intro">No fuss. Just follow these steps and make a little memory.</p>
               <ol className="help-steps">
                 <li><span>01</span><div><strong>Turn on your camera</strong><p>Tap <b>Turn On Camera</b> and allow camera permission in your browser.</p></div></li>
-                <li><span>02</span><div><strong>Choose your look</strong><p>Pick a film mood, frame, strip size, and optional caption from the controls.</p></div></li>
+                <li><span>02</span><div><strong>Choose your look</strong><p>Pick a film mood, frame, strip size, and optional caption from the controls. Can’t decide? Take 8 and keep your best 4.</p></div></li>
                 <li><span>03</span><div><strong>Get into position</strong><p>Check the live preview, find good light, then choose a 3, 5, or 10-second countdown.</p></div></li>
                 <li><span>04</span><div><strong>Take your photos</strong><p>Tap <b>Start Photo Sequence</b>. Auto-take captures the remaining frames; turn it off to take one at a time. Keep moving during the countdown: the last two seconds before each photo become your GIF.</p></div></li>
                 <li><span>05</span><div><strong>Save your keepsake</strong><p>Use ↻ to retake or × to remove a frame, then download your finished strip or moving GIF.</p></div></li>
@@ -591,7 +583,8 @@ export default function App() {
             <div className="camera-card">
               <div className="card-topline"><span><i className={cameraOn ? 'status-dot live' : 'status-dot'} /> {cameraOn ? 'CAMERA IS READY' : 'CAMERA STANDBY'}</span><span>YOUR PHOTOS STAY ON THIS DEVICE</span></div>
               <div className="viewfinder">
-                <video ref={videoRef} autoPlay playsInline muted className={'live-video ' + (facing === 'user' ? 'mirror' : '')} style={{ display: cameraOn ? 'block' : 'none', filter: filter === 'mono' ? 'grayscale(1) contrast(1.08)' : filter === 'vintage' ? 'sepia(.38) contrast(.92) saturate(.82)' : filter === 'golden' ? 'sepia(.22) saturate(1.35) hue-rotate(-8deg) brightness(1.04)' : filter === 'blue' ? 'saturate(.8) hue-rotate(160deg) contrast(1.04)' : 'none' }} />
+                <video ref={videoRef} autoPlay playsInline muted className={'live-video ' + (facing === 'user' ? 'mirror' : '')} style={{ display: cameraOn ? 'block' : 'none' }} />
+                {cameraOn && <LiveView videoRef={videoRef} filter={filter} mirrored={facing === 'user'} getCrop={getCrop} />}
                 {!cameraOn && <div className="camera-placeholder"><div className="placeholder-camera">◎</div><p>YOUR NEXT FAVORITE PHOTO<br />STARTS RIGHT HERE.</p><span>ALLOW CAMERA ACCESS TO BEGIN</span></div>}
                 <div className="viewfinder-corners"><i/><i/><i/><i/></div><div className="camera-composition-guides" aria-hidden="true"><i/><i/></div><div className="viewfinder-label">AFTERGLOW / LIVE VIEW</div><div className="viewfinder-counter">{String(photos.length).padStart(2, '0')} <span>/ {String(slots).padStart(2, '0')}</span></div>
                 {flash && <div className="capture-flash" aria-hidden="true" />}
@@ -599,7 +592,7 @@ export default function App() {
               </div>
               {cameraError && <div className="error-message" role="alert"><p>{cameraError}</p><button onClick={function () { startCamera(facing) }}>RETRY CAMERA</button><small>Tip: if this page is inside Instagram or Messenger, open it in Safari or Chrome.</small></div>}
               <div className="camera-actions">
-                {!cameraOn ? <button className="primary-button camera-start" onClick={function () { startCamera() }}>◎ &nbsp; TURN ON CAMERA</button> : <button className="primary-button shutter-button" onClick={startCapture} disabled={shooting || allSlotsFilled}><span className="shutter-icon">●</span>{allSlotsFilled ? 'YOUR STRIP IS READY' : shooting ? 'GET READY…' : autoSequence ? 'START PHOTO SEQUENCE' : 'TAKE A PHOTO'}</button>}
+                {!cameraOn ? <button className="primary-button camera-start" onClick={function () { startCamera() }}>◎ &nbsp; TURN ON CAMERA</button> : <button className="primary-button shutter-button" onClick={pickReady ? scrollToPicker : startCapture} disabled={shooting || (allShotsTaken && !picking)}><span className="shutter-icon">●</span>{shooting ? 'GET READY…' : pickReady ? 'PICK YOUR FAVORITES ↓' : allShotsTaken ? 'YOUR STRIP IS READY' : autoSequence ? 'START PHOTO SEQUENCE' : 'TAKE A PHOTO'}</button>}
                 {cameraOn && cameraChoices > 1 && <button className="icon-button" title="Switch camera" aria-label="Switch camera" onClick={function () { startCamera(facing === 'user' ? 'environment' : 'user') }}>⇄</button>}
                 {cameraOn && <button className="text-button" onClick={stopCamera}>TURN OFF</button>}
               </div>
@@ -610,9 +603,9 @@ export default function App() {
 
             <aside className="control-panel">
               <div className="panel-header"><span>MAKE IT YOURS</span><span className="panel-number">{photos.length} / {slots}</span></div>
-              <div className="control-group"><div className="control-title"><span>PHOTO STRIP</span><span>CHOOSE A SIZE</span></div><div className="choice-row">{[2, 3, 4].map(function (count) { return <button key={count} aria-pressed={slots === count} className={slots === count ? 'choice active' : 'choice'} onClick={function () { chooseSlots(count) }}>{count} photos</button> })}</div></div>
-              <div className="control-group"><div className="control-title"><span>FILM MOOD</span><span>CHOOSE YOUR TONE</span></div><div className="filter-grid">{FILTERS.map(function (item) { return <button key={item.id} aria-pressed={filter === item.id} className={filter === item.id ? 'filter-choice active' : 'filter-choice'} onClick={function () { setFilter(item.id) }}><span className={'filter-swatch swatch-' + item.id}><span>Ag</span></span><span>{item.name}</span></button> })}</div></div>
-              <div className="control-group"><div className="control-title"><span>FRAME STYLE</span><span>MAKE IT YOURS</span></div><div className="frame-options">{FRAMES.map(function (item) { return <button key={item.id} aria-pressed={frame === item.id} className={frame === item.id ? 'frame-choice active' : 'frame-choice'} onClick={function () { setFrame(item.id) }}><span className={'frame-swatch frame-' + item.id}><i/><i/><i/></span><span>{item.name}</span></button> })}</div></div>
+              <div className="control-group"><div className="control-title"><span>PHOTO STRIP</span><span>CHOOSE A SIZE</span></div><div className="choice-row">{SIZES.map(function (item) { return <button key={item.id} aria-pressed={sizeId === item.id} className={sizeId === item.id ? 'choice active' : 'choice'} disabled={shooting} onClick={function () { chooseSize(item) }}>{item.name}</button> })}</div></div>
+              <div className="control-group"><div className="control-title"><span>FILM MOOD</span><span>CHOOSE YOUR TONE</span></div><div className="filter-grid">{FILTERS.map(function (item) { return <button key={item.id} aria-pressed={filter === item.id} className={filter === item.id ? 'filter-choice active' : 'filter-choice'} onClick={function () { setFilter(item.id) }}><span className={'filter-swatch swatch-' + item.id} aria-hidden="true"><span>Ag</span></span><span>{item.name}</span></button> })}</div></div>
+              <div className="control-group"><div className="control-title"><span>FRAME STYLE</span><span>MAKE IT YOURS</span></div><div className="frame-options">{FRAMES.map(function (item) { return <button key={item.id} aria-pressed={frame === item.id} className={frame === item.id ? 'frame-choice active' : 'frame-choice'} onClick={function () { setFrame(item.id) }}><span className={'frame-swatch frame-' + item.id}><i/><i/><i/><i/></span><span>{item.name}</span></button> })}</div></div>
               <div className="control-group caption-group"><label className="control-title" htmlFor="caption"><span>YOUR CAPTION</span><span>OPTIONAL</span></label><input id="caption" value={caption} maxLength={48} onChange={function (e) { setCaption(e.target.value) }} placeholder="A little moment, forever." /></div>
               <div className="control-group mirror-control"><label><input type="checkbox" checked={mirrorSaved} onChange={function (e) { setMirrorSaved(e.target.checked) }} /> Save selfies mirrored</label></div>
               <div className="strip-progress"><div className="progress-copy"><span>YOUR PHOTOS</span><span>{photos.length} OF {slots}</span></div><div className="progress-track"><span style={{ width: Math.min(100, photos.length / slots * 100) + '%' }}/></div></div>
@@ -622,13 +615,28 @@ export default function App() {
           </div>
 
           <div className="result-section" id="keepsake">
-            <div className="result-heading"><div><p className="eyebrow">✳ THE LITTLE THINGS, DEVELOPED</p><h3>{allSlotsFilled ? 'Your strip is ready' : 'Your keepsake'}<span>.</span></h3></div><span className="result-count">{photos.length} / {slots} PHOTOS</span></div>
-            <div className="result-layout">
-              <div className="strip-stage"><div className="photo-strip frame-preview" data-frame={frame} style={holiday && { backgroundColor: holiday.background, backgroundImage: 'url("' + holiday.side + '")' }}>
-                {holiday && <HolidayArt art={holiday.top} lettering={holiday.lettering} />}
-                {photos.length === 0 ? <div className="empty-strip"><span>✳</span><p>YOUR MEMORIES<br />WILL LIVE HERE</p><small>TAKE YOUR FIRST PHOTO TO BEGIN</small></div> : photos.map(function (photo, index) { return <div className="strip-photo" key={photo.id}><img src={photo.src} alt={'Photobooth photo ' + (index + 1)} /><span className="photo-index">{String(index + 1).padStart(2, '0')}</span><div className="photo-tools"><button aria-label={'Retake photo ' + (index + 1)} title="Retake this photo" disabled={!cameraOn || shooting} onClick={function () { retakePhoto(photo.id) }}>↻</button><button aria-label={'Delete photo ' + (index + 1)} title="Delete this photo" onClick={function () { removePhoto(photo.id) }}>×</button></div></div> })}{holiday ? <HolidayArt art={holiday.bottom} lettering={[{ ...holiday.caption, text: caption, weight: 500, family: HOLIDAY_FONTS.mono }]} /> : photos.length > 0 && <div className="strip-caption">{caption}</div>}
+            <div className="result-heading"><div><p className="eyebrow">✳ THE LITTLE THINGS, DEVELOPED</p><h3>{stripReady ? 'Your strip is ready' : 'Your keepsake'}<span>.</span></h3></div><span className="result-count">{stripPhotos.length} / {size.keep} PHOTOS</span></div>
+            {picking && photos.length > 0 && <section className="picker" id="picker" aria-labelledby="picker-title">
+              <div className="picker-heading">
+                <h4 id="picker-title">Pick your {size.keep} favorites</h4>
+                <p role="status">{pickNotice || (stripReady ? 'All set. Tap a photo to swap it out.' : 'Tap them in the order you want on the strip. ' + picksLeft + ' to go.')}</p>
               </div>
-              {photos.length > 0 && <figure className="gif-card">
+              <div className="picker-grid">
+                {photos.map(function (photo, index) {
+                  const place = picks.indexOf(photo.id) + 1
+                  return <div className={'picker-item' + (place ? ' picked' : stripReady ? ' resting' : '')} key={photo.id}>
+                    <button className="picker-photo" aria-pressed={place > 0} aria-label={'Photo ' + (index + 1) + (place ? ', number ' + place + ' on your strip' : '')} onClick={function () { togglePick(photo.id) }}><img src={photo.src} alt="" /><span className="picker-badge" aria-hidden="true">{place || ''}</span></button>
+                    <button className="picker-retake" aria-label={'Retake photo ' + (index + 1)} title="Retake this photo" disabled={!cameraOn || shooting} onClick={function () { retakePhoto(photo.id) }}>↻</button>
+                  </div>
+                })}
+              </div>
+            </section>}
+            <div className="result-layout">
+              <div className="strip-stage">
+              <StripPreview photos={stripPhotos} frame={frame} caption={caption}
+                empty={picking && photos.length ? <><span>✳</span><p>YOUR FAVORITES<br />WILL LIVE HERE</p><small>PICK {size.keep} PHOTOS ABOVE</small></> : <><span>✳</span><p>YOUR MEMORIES<br />WILL LIVE HERE</p><small>TAKE YOUR FIRST PHOTO TO BEGIN</small></>}
+                renderTools={picking ? null : function (photo, index) { return <div className="photo-tools"><button aria-label={'Retake photo ' + (index + 1)} title="Retake this photo" disabled={!cameraOn || shooting} onClick={function () { retakePhoto(photo.id) }}>↻</button><button aria-label={'Delete photo ' + (index + 1)} title="Delete this photo" onClick={function () { removePhoto(photo.id) }}>×</button></div> }} />
+              {canSave && <figure className="gif-card">
                 <div className="gif-screen" aria-busy={gifStatus === 'working'}>
                   {gif ? <img src={gifPlaying ? gif.url : gif.poster} width={gif.width} height={gif.height} alt="Moving GIF of the moments before each photo" /> : <p>{gifStatus === 'error' ? 'We couldn’t make your GIF. Change the frame or retake a photo to try again.' : 'Making your GIF…'}</p>}
                   {gif && <button className="gif-toggle" onClick={function () { setGifPlaying(!gifPlaying) }} aria-label={gifPlaying ? 'Pause GIF' : 'Play GIF'} title={gifPlaying ? 'Pause' : 'Play'}><svg viewBox="0 0 16 16" aria-hidden="true"><path d={gifPlaying ? 'M4 3h3v10H4zM9 3h3v10H9z' : 'M5 3l8 5-8 5z'} /></svg></button>}
@@ -638,10 +646,10 @@ export default function App() {
                 {typeof navigator !== 'undefined' && navigator.share && <button className="secondary-button" disabled={!gifReady} onClick={shareGif}>SHARE GIF ↗</button>}
               </figure>}
               </div>
-              <div className="download-card"><span className="download-icon">↘</span><p className="eyebrow">A MEMORY TO KEEP</p><h4>{allSlotsFilled ? 'A little piece of today.' : 'Ready when you are.'}</h4><p className="download-description">Your photos stay in this browser. Retake or remove a frame any time before saving your strip.</p>
-                <button className="primary-button download-button" disabled={!photos.length} onClick={function () { downloadStrip(downloadType) }}>DOWNLOAD YOUR STRIP <span>↓</span></button>
+              <div className="download-card"><span className="download-icon">↘</span><p className="eyebrow">A MEMORY TO KEEP</p><h4>{stripReady ? 'A little piece of today.' : 'Ready when you are.'}</h4><p className="download-description">Your photos stay in this browser. Retake or remove a frame any time before saving your strip.</p>
+                <button className="primary-button download-button" disabled={!canSave} onClick={function () { downloadStrip(downloadType) }}>{picking && photos.length > 0 && !stripReady ? 'PICK ' + picksLeft + ' MORE TO DOWNLOAD' : <>DOWNLOAD YOUR STRIP <span>↓</span></>}</button>
                 <button className="format-link" onClick={function () { setDownloadType(downloadType === 'png' ? 'jpeg' : 'png') }}>Format: {downloadType.toUpperCase()} · change</button>
-                {typeof navigator !== 'undefined' && navigator.share && <button className="secondary-button" disabled={!photos.length} onClick={shareStrip}>SHARE / SAVE TO PHOTOS ↗</button>}
+                {typeof navigator !== 'undefined' && navigator.share && <button className="secondary-button" disabled={!canSave} onClick={shareStrip}>SHARE / SAVE TO PHOTOS ↗</button>}
                 <small>MADE WITH A LITTLE NOSTALGIA. STORED ON YOUR DEVICE.</small>
               </div>
             </div>

@@ -1,5 +1,5 @@
 import { GIFEncoder, applyPalette, quantize } from 'gifenc'
-import { STRIP_WIDTH, loadImage, prepareFrame } from './strip.js'
+import { STRIP_WIDTH, loadPhoto, prepareFrame } from './strip.js'
 
 // How each countdown is recorded: the last two seconds, at eight small frames a second.
 export const CLIP_WIDTH = 400
@@ -38,7 +38,7 @@ function buildTimeline(photos, stills) {
 function buildPalette(draw, photos, stills) {
   const samples = photos.flatMap(function (photo, index) {
     return photo.clip && photo.clip.length ? [photo.clip[0].canvas, stills[index]] : [stills[index]]
-  }).map(function (image) { return readPixels(draw([image])) })
+  }).map(function (image) { return readPixels(draw([image]).canvas) })
   const pixels = new Uint8ClampedArray(samples.length * samples[0].length)
   samples.forEach(function (data, index) { pixels.set(data, index * data.length) })
   return quantize(pixels, TRANSPARENT)
@@ -48,11 +48,11 @@ function buildPalette(draw, photos, stills) {
 export async function makeGif({ photos, frame, caption, isCancelled }) {
   const [draw, stills] = await Promise.all([
     prepareFrame({ frame, caption, single: true, scale: GIF_WIDTH / STRIP_WIDTH }),
-    Promise.all(photos.map(function (photo) { return loadImage(photo.src) }))
+    Promise.all(photos.map(loadPhoto))
   ])
   if (isCancelled()) return null
 
-  const poster = draw([stills[0]])
+  const poster = draw([stills[0]]).canvas
   const { width, height } = poster
   const palette = buildPalette(draw, photos, stills)
   // The transparent slot must exist in the color table even when the photos need fewer colors.
@@ -65,7 +65,7 @@ export async function makeGif({ photos, frame, caption, isCancelled }) {
   for (let step = 0; step < timeline.length; step++) {
     await nextTask()
     if (isCancelled()) return null
-    const data = readPixels(draw([timeline[step].image]))
+    const data = readPixels(draw([timeline[step].image]).canvas)
     const indexed = applyPalette(data, colors)
     if (step === 0) {
       shown.set(indexed)
